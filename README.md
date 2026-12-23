@@ -1,20 +1,26 @@
 # LaTeX skill
 
-[Agent instructions](SKILL.md) and `texbuild` for quiet LaTeX builds, PDF checks and page inspection. Includes article and Beamer templates.
+Build and inspect articles and Beamer slides with `texbuild`.
 
-Use the [combined TCS and LaTeX installer](https://github.com/akaviani05/tcs-skill#install-or-update) for both skills and their system dependencies. For private repositories with GitHub CLI access:
+## Install or update
+
+Includes [TCS](https://github.com/akaviani05/tcs-skill) and dependencies on Ubuntu 22.04+ or Debian 12+.
 
 ```bash
-gh api -H 'Accept: application/vnd.github.raw+json' 'repos/akaviani05/tcs-skill/contents/install.sh?ref=main' | bash
+curl -fsSL https://raw.githubusercontent.com/akaviani05/tcs-skill/main/install.sh | bash
 ```
 
-For LaTeX alone, clone this repository into `~/.agents/skills/latex` and symlink `scripts/texbuild` into `~/.local/bin` on your PATH. Requires Python 3.10+ on Linux, latexmk, a TeX engine and Poppler. Install Biber or BibTeX and fonts as needed by your document.
+Ensure `~/.local/bin` is on your `PATH`, then restart your agent.
+
+## Usage
 
 ```bash
-texbuild doctor
 texbuild new main.tex
-texbuild build main.tex
-texbuild page main.pdf 1
+texbuild new slides.tex --template beamer
+texbuild check main.tex   # Preview only
+texbuild build main.tex   # Publish on PASS
+texbuild find main.pdf "Introduction"
+texbuild page main.pdf 1  # Render PNG
 ```
 
-See [commands](references/commands.md) for more examples. Run `python3 tests/test_texbuild.py` from this repository for integration tests.
+[Agent instructions](SKILL.md) · [Commands](references/commands.md) · [Troubleshooting](references/diagnostics.md)
