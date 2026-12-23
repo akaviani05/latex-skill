@@ -1,0 +1,3 @@
+interface:
+  display_name: "LaTeX"
+  short_description: "Write, build and check LaTeX documents, figures and slides"

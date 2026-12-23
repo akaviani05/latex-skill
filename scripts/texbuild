@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""Quiet, class-independent LaTeX builds and PDF checks (Python 3.10+)."""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+ASSETS = Path(__file__).resolve().parents[1] / "assets"
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache").absolute() / "texbuild"
+ENGINES = {"pdflatex": "-pdf", "xelatex": "-xelatex", "lualatex": "-lualatex"}
+AUXILIARIES = (".aux", ".bbl", ".bcf", ".blg", ".fdb_latexmk", ".fls", ".log",
+               ".out", ".run.xml", ".toc", ".upa", ".upb", ".nav", ".snm", ".vrb",
+               ".synctex.gz", ".lof", ".lot", ".idx", ".ilg", ".ind", ".glg", ".glo",
+               ".gls", ".acn", ".acr", ".alg", ".xdv", ".dvi", ".synctex", ".pdfsync")
+
+
+def compact(text, size=165):
+    line = " ".join(str(text).split())
+    return line if len(line) <= size else line[:size - 1] + "…"
+
+
+def read(path):
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def directive(src, pattern):
+    with src.open(encoding="utf-8", errors="replace") as stream:
+        start = stream.read(4096)
+    m = re.search(rf"^\s*%\s*!\s*TeX\s+(?:{pattern})\s*=\s*(.+?)\s*$", start, re.I | re.M)
+    return m[1].strip("\"'") if m else None
+
+
+def master(name):
+    path = Path(name).expanduser().resolve()
+    seen = set()
+    while True:
+        if not path.is_file() or path.suffix.lower() not in (".pdf", ".tex"):
+            raise ValueError(f"expected a .tex or .pdf file: {path}")
+        if path.suffix.lower() == ".pdf":
+            return path
+        if path in seen:
+            raise ValueError(f"circular TeX root directives: {path}")
+        seen.add(path)
+        root = directive(path, "root")
+        if not root or (path.parent / root).resolve() == path:
+            return path
+        path = (path.parent / root).resolve()
+        if path.suffix.lower() != ".tex":
+            raise ValueError(f"expected a .tex master in the root directive: {path}")
+
+
+def engine_for(src, requested):
+    if requested != "auto":
+        return requested
+    hint = directive(src, "(?:TS-)?program")
+    if hint:
+        if hint.lower() not in ENGINES:
+            raise ValueError(f"unrecognized TeX program '{hint}'; specify --engine or use the project recipe")
+        return hint.lower()
+    preamble = re.sub(r"(?<!\\)%.*", "", read(src).split(r"\begin{document}", 1)[0])
+    if re.search(r"\\(?:usepackage|RequirePackage)(?:\[[^\]]*\])?\{[^}]*(?:xeCJK|xltxtra|xepersian)", preamble):
+        return "xelatex"
+    if re.search(r"\\(?:usepackage|RequirePackage)(?:\[[^\]]*\])?\{[^}]*(?:fontspec|unicode-math|luacode|luatexja)", preamble):
+        return "lualatex"
+    return "pdflatex"
+
+
+def folder_for(path):
+    key = hashlib.sha256(os.fsencode(path)).hexdigest()[:16]
+    label = re.sub(r"[^a-zA-Z0-9_-]", "_", path.stem)[:40]
+    return CACHE / f"{label}-{key}"
+
+
+def short_pages(numbers):
+    return ",".join(map(str, numbers[:8])) + (f" +{len(numbers)-8}" if len(numbers) > 8 else "")
+
+
+def quantity(n, unit):
+    return f"{n} {unit}" + ("" if n == 1 else "s")
+
+
+class Audit:
+    def __init__(self, path):
+        self.path = path
+        self.folder = folder_for(path)
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self.issues = []
+        self.notes = []
+        self.stats = []
+        self.details = {}
+        self.seen = set()
+
+    def add(self, message, fail=False):
+        if (message, fail) not in self.seen:
+            self.seen.add((message, fail))
+            self.issues.append({"level": "FAIL" if fail else "REVIEW", "message": message})
+
+    def finish(self, action):
+        self.issues.sort(key=lambda i: i["level"] != "FAIL")
+        status = self.issues[0]["level"] if self.issues else "PASS"
+        result = dict(status=status, action=action, file=str(self.path), stats=self.stats,
+                      details=self.details, notes=self.notes, issues=self.issues)
+        out = self.folder / ("diff.json" if action == "diff" else "result.json")
+        out.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        parts = [status, compact(self.path.name, 65), *self.stats]
+        if self.notes:
+            parts.append(quantity(len(self.notes), "note"))
+        if self.issues:
+            parts += [quantity(len(self.issues), "finding"), f"details: {out}"]
+        print(compact(" | ".join(parts), 300))
+        for issue in self.issues[:4]:
+            print(compact(f"{issue['level']} {issue['message']}"))
+        return {"PASS": 0, "FAIL": 1, "REVIEW": 3}[status]
+
+
+def run(cmd):
+    return subprocess.run(cmd, capture_output=True, env={**os.environ, "LC_ALL": "C"})
+
+
+def text_command(pdf):
+    return ["pdftotext", "-layout", "-enc", "UTF-8", pdf, "-"]
+
+
+def extract(pdf, audit, target):
+    """Verify the PDF that was actually produced. Text-free pages can be intentional."""
+    data = {}
+    for cmd in (["pdfinfo", pdf], text_command(pdf)):
+        result = run(cmd)
+        err = result.stderr.decode(errors="replace").strip()
+        if result.returncode or err:
+            message = err or f"exit {result.returncode}"
+            audit.add(f"{cmd[0]}: {message}", result.returncode != 0 or "Error" in message)
+        if result.returncode:
+            return []
+        data[cmd[0]] = result.stdout.decode(errors="replace")
+    text = data["pdftotext"]
+    target.write_text(text, encoding="utf-8")
+    pages = text.removesuffix("\f").split("\f")
+    count = re.search(r"^Pages:\s*(\d+)", data["pdfinfo"], re.M)
+    if not count or len(pages) != int(count[1]):
+        audit.add("inconsistent PDF and extracted page counts", True)
+        return []
+    for i, page in enumerate(pages, 1):
+        if "??" in page or "\ufffd" in page:
+            audit.add(f"p. {i}: check possible unresolved reference or unrecognized glyph")
+    empty = [i for i, p in enumerate(pages, 1) if not p.strip() or p.strip().isdigit()]
+    audit.details[target.stem] = {"pages": len(pages), "text_free_pages": empty}
+    if empty:
+        label = f"{target.stem[5:]} " if target.stem.startswith("diff-") else ""
+        audit.stats.append(f"inspect {label}text-free pp. {short_pages(empty)}")
+    return pages
+
+
+FATAL = re.compile(r"undefined|multiply defined|repeated entry|duplicate entry|didn't find a database"
+                   r"|rerun (?:latex|biber)|\(re\)run biber|duplicate ignored|missing character", re.I)
+OPTION_NOTICE = re.compile(r"Package hyperref Warning: Option `[^']+' has already been used,")
+
+
+def diagnostics(audit, log, blg, failed=False):
+    """Use the final TeX pass and bibliography log, not transient early warnings."""
+    lines = read(log).splitlines() if log.is_file() else []
+    if blg.is_file():
+        for line in read(blg).splitlines():
+            warning = re.search(r"\b(WARN|ERROR|FATAL) - (.+)", line)
+            if warning:
+                audit.add(f"Biber: {warning[2]}", warning[1] != "WARN" or bool(FATAL.search(warning[2])))
+            elif line.startswith("Warning--") or "Repeated entry---" in line:
+                audit.add(f"BibTeX: {line}", bool(FATAL.search(line)))
+    if not lines:
+        audit.add(f"missing or empty TeX log: {log.name}", True)
+    elif not failed and not any(line.startswith("Output written on ") for line in lines):
+        audit.add("no output record in final TeX log; check the log belongs to this PDF")
+    for index, line in enumerate(lines):
+        if re.match(r"^! |^.*\.\w+:\d+: ", line):
+            context = next((s for s in lines[index+1:index+8] if re.match(r"^l\.\d+", s)), "")
+            audit.add(f"{line} {context}", True)
+        elif line.startswith("Missing character:"):
+            audit.add(line, True)
+        elif failed:
+            # A stopped first pass can have many incidental "undefined" warnings.
+            continue
+        elif line.startswith("Underfull ") or OPTION_NOTICE.fullmatch(line):
+            audit.notes.append(line)
+        elif line.startswith("Overfull "):
+            audit.add(line)
+        elif "Warning:" in line or re.search(r"\b(?:pdfTeX|LuaTeX|XeTeX|pdf backend) warning", line, re.I):
+            message = line
+            for following in lines[index+1:index+5]:
+                if not following or (len(line) < 79 and not following.startswith("(")):
+                    break
+                message += ("" if len(line) >= 79 else " ") + following
+                line = following
+            audit.add(message, bool(FATAL.search(message)))
+    if failed and not any(i["level"] == "FAIL" for i in audit.issues):
+        console = read(audit.folder / "console.log").splitlines()
+        errors = [s for s in console if re.search(r"\berror\b|not found|missing input", s, re.I)
+                  and "-file-line-error" not in s]
+        audit.add(errors[0] if errors else "latexmk failed; see console.log", True)
+
+
+def stage(root, work, excluded, keep_bbl):
+    """Mirror project inputs with their relative paths, without old build products."""
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and
+                   d not in ("node_modules", "__pycache__", "venv") and Path(folder) / d != CACHE]
+        dest = work / Path(folder).relative_to(root)
+        dest.mkdir(exist_ok=True)
+        for name in names:
+            path = Path(folder) / name
+            if name.startswith(".") or path in excluded or not path.is_file():
+                continue
+            if name.endswith(AUXILIARIES) and not (keep_bbl and name.endswith(".bbl")):
+                continue
+            shutil.copy2(path, dest / name)
+
+
+def publish(pdf, target):
+    # The cache and destination may be on distinct filesystems.
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".texbuild-") as directory:
+        copy = Path(directory) / "checked.pdf"
+        shutil.copyfile(pdf, copy)
+        copy.replace(target)
+
+
+def changed(old, new):
+    return [i+1 for i in range(max(len(old), len(new)))
+            if i >= min(len(old), len(new)) or old[i] != new[i]]
+
+
+def compile_tex(audit, args):
+    src, folder = audit.path, audit.folder
+    target = Path(args.output).expanduser().absolute() if getattr(args, "output", None) else src.with_suffix(".pdf")
+    if target.suffix.lower() != ".pdf":
+        raise ValueError("--output must end in .pdf")
+    root = Path(args.root).expanduser().resolve() if args.root else src.parent
+    if not src.is_relative_to(root) or not root.is_dir():
+        raise ValueError("--root must contain the master .tex")
+    if root in (Path.home(), Path(root.anchor), Path(tempfile.gettempdir())):
+        raise ValueError("use a dedicated document directory; the input tree is copied for every build")
+    engine = engine_for(src, args.engine)
+    audit.stats.append(engine)
+    audit.details.update(engine=engine, target=str(target), published=False)
+    draft = folder / "candidate.pdf"
+    log, blg = folder / "final.log", folder / "bibliography.blg"
+    for p in (draft, log, blg, folder / "result.json", folder / "text.txt", folder / "previous.txt",
+              folder / "console.log"):
+        p.unlink(missing_ok=True)
+    for tool in ("latexmk", engine, "pdftotext", "pdfinfo"):
+        if not shutil.which(tool):
+            raise ValueError(f"{tool} missing from PATH; see texbuild doctor")
+    with tempfile.TemporaryDirectory(dir=folder) as temp:
+        work = Path(temp)
+        stage(root, work, {target, src.with_suffix(".pdf")}, args.keep_bbl)
+        cwd = work / src.parent.relative_to(root)
+        cmd = ["latexmk", "-norc", ENGINES[engine], "-file-line-error",
+               "-interaction=nonstopmode", "-halt-on-error", "-recorder"]
+        if args.keep_bbl:
+            cmd.append("-bibtex-")
+        with (folder / "console.log").open("wb") as stream:
+            result = subprocess.run([*cmd, "./" + src.name], cwd=cwd,
+                                    stdout=stream, stderr=subprocess.STDOUT)
+        for dest, suffix in ((log, ".log"), (blg, ".blg")):
+            artifact = cwd / src.with_suffix(suffix).name
+            if artifact.is_file():
+                artifact.replace(dest)
+        diagnostics(audit, log, blg, failed=result.returncode != 0)
+        if result.returncode:
+            return
+        pdf = cwd / src.with_suffix(".pdf").name
+        if not pdf.is_file():
+            audit.add("latexmk did not produce the expected PDF", True)
+            return
+        pdf.replace(draft)
+    pages = extract(draft, audit, folder / "text.txt")
+    audit.stats.append(quantity(len(pages), "page"))
+    if target.is_file():
+        old = extract(target, Audit(target), folder / "previous.txt")
+        if old:
+            delta = changed(old, pages)
+            audit.details["text_changed"] = delta
+            audit.stats.append(f"text changed pp. {short_pages(delta)}" if delta else "same extracted text")
+    captions = [i for i, page in enumerate(pages, 1) if re.search(r"^\s*(?:Figure|Fig\.) \d", page, re.M)]
+    if captions:
+        audit.details["figure_pages"] = captions
+        audit.stats.append("inspect figures pp. " + short_pages(captions))
+    elif re.search(r"\\(?:includegraphics|begin\{(?:figure\*?|tikzpicture)\})", read(src)):
+        audit.stats.append("inspect graphics")
+    if args.action == "build" and not audit.issues:
+        publish(draft, target)
+        audit.details["published"] = True
+        audit.stats.append(f"published {target.name}")
+    else:
+        audit.stats.append("candidate only")
+
+
+def pdf_path(path):
+    if path.suffix.lower() == ".pdf":
+        return path
+    draft = folder_for(path) / "candidate.pdf"
+    if not draft.is_file():
+        raise ValueError(f"no candidate for {path.name}; first run texbuild check on the source")
+    return draft
+
+
+def find_text(path, phrase):
+    """Return bounded page-local excerpts, tolerating layout spaces and line wraps."""
+    phrase = " ".join(phrase.split())
+    if not phrase:
+        raise ValueError("specify text to find")
+    result = run(text_command(pdf_path(path)))
+    if result.returncode or result.stderr.strip():
+        raise ValueError(result.stderr.decode(errors="replace") or "text extraction failed")
+    pattern = re.compile(re.escape(phrase), re.I)
+    excerpts = []
+    count = 0
+    for i, page in enumerate(result.stdout.decode(errors="replace").split("\f"), 1):
+        line = " ".join(page.split())
+        for hit in pattern.finditer(line):
+            count += 1
+            if len(excerpts) < 4:
+                before, after = max(0, hit.start() - 55), hit.end() + 70
+                snippet = ("…" if before else "") + line[before:after] + ("…" if after < len(line) else "")
+                excerpts.append(compact(f"p. {i}: {snippet}"))
+    print(("1 text match" if count == 1 else f"{count} text matches") + (" | showing first 4" if count > 4 else ""))
+    for excerpt in excerpts:
+        print(excerpt)
+    return 0 if count else 1
+
+
+def raster(pdf, number, dpi):
+    page = str(number)
+    image = run(["pdftoppm", "-png", "-singlefile", "-r", str(dpi), "-f", page, "-l", page, pdf])
+    if image.returncode or not image.stdout.startswith(b"\x89PNG"):
+        raise ValueError(image.stderr.decode(errors="replace") or f"could not render page {number}")
+    return image.stdout
+
+
+def render(path, args):
+    if args.number < 1 or args.dpi < 1:
+        raise ValueError("page and DPI must be positive")
+    target = (Path(args.output).expanduser() if args.output else
+              folder_for(path) / f"page-{args.number}-{args.dpi}.png")
+    if target.suffix.lower() != ".png":
+        raise ValueError("--output must end in .png")
+    image = raster(pdf_path(path), args.number, args.dpi)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(image)
+    print(target)
+
+
+def compare(audit, args):
+    old, new = pdf_path(master(args.old)), pdf_path(audit.path)
+    audit.details.update(old=str(old), new=str(new))
+    a = extract(old, audit, audit.folder / "diff-old.txt")
+    b = extract(new, audit, audit.folder / "diff-new.txt")
+    if not a or not b:
+        return
+    audit.stats.append(f"{len(a)} -> {len(b)} pp")
+    delta = changed(a, b)
+    audit.details["text_changed"] = delta
+    audit.stats.append("text changed: " + (short_pages(delta) or "none"))
+    if args.visual:
+        different = [i for i in range(1, max(len(a), len(b))+1)
+                     if i > min(len(a), len(b)) or raster(old, i, 96) != raster(new, i, 96)]
+        audit.details["visual_changed_96dpi"] = different
+        audit.stats.append("96 dpi changed: " + (short_pages(different) or "none"))
+
+
+def create(args):
+    template = (ASSETS / (args.template + ".tex") if args.template in ("article", "beamer")
+                else Path(args.template).expanduser())
+    target = Path(args.file).expanduser()
+    if target.suffix != ".tex" or template.suffix != ".tex" or not template.is_file():
+        raise ValueError("supply a .tex destination and a built-in template or existing .tex file")
+    content = template.read_bytes()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("xb") as stream:
+        stream.write(content)
+    print("CREATED", target)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="action", required=True)
+    new = commands.add_parser("new", help="create a .tex file without overwriting an existing file")
+    new.add_argument("file")
+    new.add_argument("--template", default="article", help="article (default), beamer or a .tex file")
+    build = commands.add_parser("build", help="clean build, check and atomically publish a PDF")
+    build.add_argument("-o", "--output", help="destination .pdf (default: beside master)")
+    check = commands.add_parser("check", help="compile a .tex without publishing or inspect an existing PDF")
+    check.add_argument("--log", help="also check a final .log and adjacent .blg with an existing PDF")
+    for command in (build, check):
+        command.add_argument("file")
+        command.add_argument("--engine", choices=["auto", *ENGINES], default="auto")
+        command.add_argument("--root", help="directory to stage when the master uses parent/sibling inputs")
+        command.add_argument("--keep-bbl", action="store_true", help="use a supplied .bbl without BibTeX/Biber")
+    diff = commands.add_parser("diff", help="compare two PDFs or last .tex candidates by page")
+    diff.add_argument("old")
+    diff.add_argument("file")
+    diff.add_argument("--visual", action="store_true", help="also compare 96 dpi rasterizations")
+    find = commands.add_parser("find", help="show up to four page-numbered text matches in a PDF or candidate")
+    find.add_argument("file")
+    find.add_argument("phrase")
+    page = commands.add_parser("page", help="render one page of a PDF or latest .tex candidate")
+    page.add_argument("file")
+    page.add_argument("number", type=int)
+    page.add_argument("--dpi", type=int, default=120)
+    page.add_argument("-o", "--output")
+    commands.add_parser("dir", help="show evidence directory").add_argument("file")
+    commands.add_parser("doctor", help="show installed and missing programs")
+    args = parser.parse_args()
+    if args.action == "doctor":
+        tools = ["latexmk", *ENGINES, "bibtex", "biber", "pdfinfo", "pdftotext", "pdftoppm"]
+        missing = [k for k in tools if not shutil.which(k)]
+        print("Installed:", " ".join(k for k in tools if k not in missing), "| Missing:", " ".join(missing) or "none")
+        return int(bool(missing))
+    if args.action == "new":
+        return create(args)
+    src = master(args.file)
+    if args.action == "dir":
+        print(folder_for(src))
+        return
+    if args.action == "page":
+        return render(src, args)
+    if args.action == "find":
+        return find_text(src, args.phrase)
+    audit = Audit(src)
+    # Concurrent workers must not validate one candidate and publish another.
+    with (audit.folder / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if args.action == "diff":
+            compare(audit, args)
+        elif src.suffix.lower() == ".tex":
+            if getattr(args, "log", None):
+                raise ValueError("use --log with an existing PDF")
+            compile_tex(audit, args)
+        elif args.action == "check":
+            if args.log:
+                log = Path(args.log).expanduser()
+                diagnostics(audit, log, log.with_suffix(".blg"))
+            pages = extract(src, audit, audit.folder / "text.txt")
+            audit.stats.append(quantity(len(pages), "page"))
+        else:
+            raise ValueError("build expects a .tex file")
+        return audit.finish(args.action)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError) as error:
+        print("ERROR", compact(error), file=sys.stderr)
+        sys.exit(2)
