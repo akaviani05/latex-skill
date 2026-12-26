@@ -1,6 +1,6 @@
 # Visual review
 
-Follow the document’s style and venue requirements. For ordinary prose edits, check the changed text. Render pages when revising figures, slides or complex displays, investigating layout warnings, or reviewing appearance.
+Use the [entrypoint's visual review rule](../SKILL.md). For routine checks use `texbuild pages main.tex` and the final log. Follow the document’s style and venue requirements.
 
 `texbuild page main.pdf 3` renders physical page 3. Open the returned PNG. Use `main.tex` for the latest candidate. To locate changes in graphics or typography, use `texbuild diff main.pdf main.tex --visual`.
 

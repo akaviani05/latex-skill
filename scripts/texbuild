@@ -112,13 +112,18 @@ class Audit:
         out = self.folder / ("diff.json" if action == "diff" else "result.json")
         out.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         parts = [status, compact(self.path.name, 65), *self.stats]
-        if self.notes:
-            parts.append(quantity(len(self.notes), "note"))
+        options = sum(bool(OPTION_NOTICE.fullmatch(line)) for line in self.notes)
+        if options:
+            parts.append(quantity(options, "hyperref option warning"))
+        if len(self.notes) > options:
+            parts.append(f"{len(self.notes)-options} underfull")
         if self.issues:
-            parts += [quantity(len(self.issues), "finding"), f"details: {out}"]
+            parts.append(quantity(len(self.issues), "finding"))
         print(compact(" | ".join(parts), 300))
-        for issue in self.issues[:4]:
+        for issue in self.issues[:3]:
             print(compact(f"{issue['level']} {issue['message']}"))
+        if self.notes or self.issues:
+            print(f"Details: {out}")
         return {"PASS": 0, "FAIL": 1, "REVIEW": 3}[status]
 
 
@@ -207,20 +212,74 @@ def diagnostics(audit, log, blg, failed=False):
         audit.add(errors[0] if errors else "latexmk failed; see console.log", True)
 
 
-def stage(root, work, excluded, keep_bbl):
-    """Mirror project inputs with their relative paths, without old build products."""
-    for folder, dirs, names in os.walk(root):
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def inputs(root, excluded, keep_bbl):
+    """Content matters even for same-size edits with restored timestamps."""
+    result = {}
+    def fail(error):
+        raise error
+    for folder, dirs, names in os.walk(root, onerror=fail):
         dirs[:] = [d for d in dirs if not d.startswith(".") and
                    d not in ("node_modules", "__pycache__", "venv") and Path(folder) / d != CACHE]
-        dest = work / Path(folder).relative_to(root)
-        dest.mkdir(exist_ok=True)
         for name in names:
             path = Path(folder) / name
             if name.startswith(".") or path in excluded or not path.is_file():
                 continue
             if name.endswith(AUXILIARIES) and not (keep_bbl and name.endswith(".bbl")):
                 continue
-            shutil.copy2(path, dest / name)
+            result[str(path.relative_to(root))] = digest(path)
+    return result
+
+
+def work_state(work):
+    """Detect lost or externally modified state, including the PDF, logs and auxiliaries."""
+    state = {}
+    for path in work.rglob("*"):
+        if path.is_symlink():
+            return None
+        if path.is_file():
+            stat = path.stat()
+            state[str(path.relative_to(work))] = [stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns]
+    return state
+
+
+def stage(root, work, manifest, config, current, clean):
+    # Invalidate before any mutation. A stopped/failed run cannot seed the next one.
+    saved = {}
+    if manifest.exists():
+        try:
+            saved = json.loads(read(manifest))
+        except ValueError:
+            pass
+        manifest.unlink()
+    # A new or missing file can change TeX's search path or \IfFileExists
+    # without triggering a latexmk dependency. Recreate the mirror in that case.
+    reuse = (not clean and isinstance(saved, dict) and saved.get("config") == config
+             and isinstance(saved.get("inputs"), dict) and saved["inputs"].keys() == current.keys()
+             and saved.get("work") and saved["work"] == work_state(work))
+    if not reuse and work.exists():
+        shutil.rmtree(work)
+    for name, fingerprint in current.items():
+        if reuse and saved["inputs"][name] == fingerprint:
+            continue
+        target = work / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        previous = int(target.stat().st_mtime) if reuse else None
+        target.unlink(missing_ok=True)
+        shutil.copy2(root / name, target)
+        if digest(target) != fingerprint:
+            raise ValueError(f"{name} changed while staging; retry")
+        # latexmk can reuse a digest on equal whole-second mtime and size.
+        if previous == int(target.stat().st_mtime):
+            os.utime(target, (previous - 1, previous - 1))
+    return bool(reuse)
 
 
 def publish(pdf, target):
@@ -246,7 +305,7 @@ def compile_tex(audit, args):
     if not src.is_relative_to(root) or not root.is_dir():
         raise ValueError("--root must contain the master .tex")
     if root in (Path.home(), Path(root.anchor), Path(tempfile.gettempdir())):
-        raise ValueError("use a dedicated document directory; the input tree is copied for every build")
+        raise ValueError("use a dedicated document directory for the input mirror")
     engine = engine_for(src, args.engine)
     audit.stats.append(engine)
     audit.details.update(engine=engine, target=str(target), published=False)
@@ -258,29 +317,39 @@ def compile_tex(audit, args):
     for tool in ("latexmk", engine, "pdftotext", "pdfinfo"):
         if not shutil.which(tool):
             raise ValueError(f"{tool} missing from PATH; see texbuild doctor")
-    with tempfile.TemporaryDirectory(dir=folder) as temp:
-        work = Path(temp)
-        stage(root, work, {target, src.with_suffix(".pdf")}, args.keep_bbl)
-        cwd = work / src.parent.relative_to(root)
-        cmd = ["latexmk", "-norc", ENGINES[engine], "-file-line-error",
-               "-interaction=nonstopmode", "-halt-on-error", "-recorder"]
-        if args.keep_bbl:
-            cmd.append("-bibtex-")
-        with (folder / "console.log").open("wb") as stream:
-            result = subprocess.run([*cmd, "./" + src.name], cwd=cwd,
-                                    stdout=stream, stderr=subprocess.STDOUT)
-        for dest, suffix in ((log, ".log"), (blg, ".blg")):
-            artifact = cwd / src.with_suffix(suffix).name
-            if artifact.is_file():
-                artifact.replace(dest)
-        diagnostics(audit, log, blg, failed=result.returncode != 0)
-        if result.returncode:
-            return
-        pdf = cwd / src.with_suffix(".pdf").name
-        if not pdf.is_file():
-            audit.add("latexmk did not produce the expected PDF", True)
-            return
-        pdf.replace(draft)
+    work, manifest = folder / "work", folder / "state.json"
+    excluded = {target, src.with_suffix(".pdf")}
+    current = inputs(root, excluded, args.keep_bbl)
+    env = {k: v for k, v in os.environ.items() if k.startswith(("TEX", "BIB", "BST"))
+           or k in ("PATH", "SOURCE_DATE_EPOCH")}
+    config = dict(root=str(root), engine=engine, keep_bbl=args.keep_bbl,
+                  env=hashlib.sha256(json.dumps(env, sort_keys=True).encode()).hexdigest())
+    reuse = stage(root, work, manifest, config, current, args.clean)
+    cwd = work / src.parent.relative_to(root)
+    cmd = ["latexmk", "-norc", ENGINES[engine], "-file-line-error",
+           "-interaction=nonstopmode", "-halt-on-error", "-recorder"]
+    if args.keep_bbl:
+        cmd.append("-bibtex-")
+    console = folder / "console.log"
+    with console.open("wb") as stream:
+        result = subprocess.run([*cmd, "./" + src.name], cwd=cwd,
+                                stdout=stream, stderr=subprocess.STDOUT)
+    passes = len(re.findall(rf"^Run number \d+ of rule '{engine}'", read(console), re.M))
+    audit.details.update(incremental=reuse, passes=passes)
+    audit.stats.append(("incremental" if reuse else "clean") + f", {passes} TeX " +
+                       ("pass" if passes == 1 else "passes"))
+    for dest, suffix in ((log, ".log"), (blg, ".blg")):
+        artifact = cwd / src.with_suffix(suffix).name
+        if artifact.is_file():
+            shutil.copyfile(artifact, dest)
+    diagnostics(audit, log, blg, failed=result.returncode != 0)
+    if result.returncode:
+        return
+    pdf = cwd / src.with_suffix(".pdf").name
+    if not pdf.is_file():
+        audit.add("latexmk did not produce the expected PDF", True)
+        return
+    shutil.copyfile(pdf, draft)
     pages = extract(draft, audit, folder / "text.txt")
     audit.stats.append(quantity(len(pages), "page"))
     if target.is_file():
@@ -295,6 +364,10 @@ def compile_tex(audit, args):
         audit.stats.append("inspect figures pp. " + short_pages(captions))
     elif re.search(r"\\(?:includegraphics|begin\{(?:figure\*?|tikzpicture)\})", read(src)):
         audit.stats.append("inspect graphics")
+    if current != inputs(root, excluded, args.keep_bbl):
+        audit.add("project inputs changed during compilation; retry", True)
+    if not any(issue["level"] == "FAIL" for issue in audit.issues):
+        manifest.write_text(json.dumps(dict(config=config, inputs=current, work=work_state(work))))
     if args.action == "build" and not audit.issues:
         publish(draft, target)
         audit.details["published"] = True
@@ -312,18 +385,59 @@ def pdf_path(path):
     return draft
 
 
+def page_text(path):
+    pdf = pdf_path(path)
+    if path.suffix.lower() == ".tex" and (pdf.parent / "text.txt").is_file():
+        text = read(pdf.parent / "text.txt")
+    else:
+        result = run(text_command(pdf))
+        if result.returncode or result.stderr.strip():
+            raise ValueError(result.stderr.decode(errors="replace") or "text extraction failed")
+        text = result.stdout.decode(errors="replace")
+    return text.removesuffix("\f").split("\f")
+
+
+def page_number(value, count):
+    if value == "first":
+        return 1
+    if value == "last":
+        return count
+    if value.isdecimal() and 1 <= int(value) <= count:
+        return int(value)
+    raise ValueError(f"choose first, last or a physical page from 1 to {count}")
+
+
+def boundaries(path, args):
+    pages = page_text(path)
+    if args.lines < 1:
+        raise ValueError("--lines must be positive")
+    numbers = []
+    for spec in args.selection:
+        left, _, right = spec.partition("-")
+        start, stop = (page_number(v, len(pages)) for v in (left, right or left))
+        if stop < start:
+            raise ValueError("use an ascending page range")
+        numbers.extend(range(start, stop + 1))
+    for i in numbers or range(1, min(20, len(pages))+1):
+        lines = [" ".join(line.split()) for line in pages[i-1].splitlines() if line.strip()]
+        if lines and lines[-1] == str(i):
+            lines.pop()
+        if len(lines) > 2 * args.lines:
+            lines = lines[:args.lines] + ["…"] + lines[-args.lines:]
+        print(f"p. {i}/{len(pages)}: " + (" / ".join(compact(s, 112) for s in lines) or "[no body text]"))
+    if not numbers and len(pages) > 20:
+        print(f"… {len(pages)} pages; select 21-{min(40, len(pages))} or last")
+
+
 def find_text(path, phrase):
     """Return bounded page-local excerpts, tolerating layout spaces and line wraps."""
     phrase = " ".join(phrase.split())
     if not phrase:
         raise ValueError("specify text to find")
-    result = run(text_command(pdf_path(path)))
-    if result.returncode or result.stderr.strip():
-        raise ValueError(result.stderr.decode(errors="replace") or "text extraction failed")
     pattern = re.compile(re.escape(phrase), re.I)
     excerpts = []
     count = 0
-    for i, page in enumerate(result.stdout.decode(errors="replace").split("\f"), 1):
+    for i, page in enumerate(page_text(path), 1):
         line = " ".join(page.split())
         for hit in pattern.finditer(line):
             count += 1
@@ -346,6 +460,14 @@ def raster(pdf, number, dpi):
 
 
 def render(path, args):
+    if args.number == "last":
+        info = run(["pdfinfo", pdf_path(path)])
+        match = re.search(rb"^Pages:\s*(\d+)", info.stdout, re.M)
+        if not match:
+            raise ValueError("could not determine page count")
+        args.number = int(match[1])
+    else:
+        args.number = 1 if args.number == "first" else int(args.number)
     if args.number < 1 or args.dpi < 1:
         raise ValueError("page and DPI must be positive")
     target = (Path(args.output).expanduser() if args.output else
@@ -395,12 +517,13 @@ def main():
     new = commands.add_parser("new", help="create a .tex file without overwriting an existing file")
     new.add_argument("file")
     new.add_argument("--template", default="article", help="article (default), beamer or a .tex file")
-    build = commands.add_parser("build", help="clean build, check and atomically publish a PDF")
+    build = commands.add_parser("build", help="incrementally build, check and atomically publish a PDF")
     build.add_argument("-o", "--output", help="destination .pdf (default: beside master)")
     check = commands.add_parser("check", help="compile a .tex without publishing or inspect an existing PDF")
     check.add_argument("--log", help="also check a final .log and adjacent .blg with an existing PDF")
     for command in (build, check):
         command.add_argument("file")
+        command.add_argument("--clean", action="store_true", help="discard the master’s cached build state first")
         command.add_argument("--engine", choices=["auto", *ENGINES], default="auto")
         command.add_argument("--root", help="directory to stage when the master uses parent/sibling inputs")
         command.add_argument("--keep-bbl", action="store_true", help="use a supplied .bbl without BibTeX/Biber")
@@ -411,14 +534,22 @@ def main():
     find = commands.add_parser("find", help="show up to four page-numbered text matches in a PDF or candidate")
     find.add_argument("file")
     find.add_argument("phrase")
+    pages = commands.add_parser("pages", help="preview first and last text lines per page (default: first 20 pages)")
+    pages.add_argument("file")
+    pages.add_argument("selection", nargs="*", help="physical pages or ranges, e.g. first last or 3-7")
+    pages.add_argument("--lines", "-n", type=int, default=2, help="lines per edge (default: 2)")
     page = commands.add_parser("page", help="render one page of a PDF or latest .tex candidate")
     page.add_argument("file")
-    page.add_argument("number", type=int)
+    page.add_argument("number", help="physical page number, first or last")
     page.add_argument("--dpi", type=int, default=120)
     page.add_argument("-o", "--output")
     commands.add_parser("dir", help="show evidence directory").add_argument("file")
     commands.add_parser("doctor", help="show installed and missing programs")
-    args = parser.parse_args()
+    if sys.argv[1:2] == ["pages"]:
+        args = pages.parse_intermixed_args(sys.argv[2:])
+        args.action = "pages"
+    else:
+        args = parser.parse_args()
     if args.action == "doctor":
         tools = ["latexmk", *ENGINES, "bibtex", "biber", "pdfinfo", "pdftotext", "pdftoppm"]
         missing = [k for k in tools if not shutil.which(k)]
@@ -432,6 +563,8 @@ def main():
         return
     if args.action == "page":
         return render(src, args)
+    if args.action == "pages":
+        return boundaries(src, args)
     if args.action == "find":
         return find_text(src, args.phrase)
     audit = Audit(src)
